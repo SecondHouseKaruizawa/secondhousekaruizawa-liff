@@ -17,6 +17,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     analytics: true
   }, APP_CONFIG.modules || {});
 
+  // ゲストUX・誤送信防止設定（config.js から取得・未定義時フォールバック付き）
+  const GUEST_UX = Object.assign({
+    stayCacheTtlDays: 7,
+    checkinStartHour: 15,
+    enableCheckinTimeWarning: true,
+    enableDuplicateCheckinGuard: true
+  }, APP_CONFIG.guestUxConfig || {});
+
   // ★ 備品マスタ定義（config.js の APP_CONFIG から取得・未定義時フォールバック付き）
   const INVENTORY_SECTIONS = Array.isArray(APP_CONFIG.inventorySections) ? APP_CONFIG.inventorySections : [];
   const COMMON_EQUIPMENT_SECTIONS = Array.isArray(APP_CONFIG.commonEquipments) ? APP_CONFIG.commonEquipments : [];
@@ -69,7 +77,45 @@ document.addEventListener('DOMContentLoaded', async () => {
     placeholder: '例：購入済み・配布待ち / kukkaから要運搬 など'
   }, APP_CONFIG.inventoryMemoConfig || {});
 
-  let currentLang = localStorage.getItem('app_lang') || 'ja';
+  // ==========================================
+  // ★ 初期言語の自動判定（手動選択優先 → OS言語自動判定 → 未対応言語はENフォールバック）
+  // ==========================================
+  const SUPPORTED_LANGS = ['ja', 'en', 'zh-TW', 'zh-CN'];
+
+  function resolveInitialLang(storageKey) {
+    try {
+      const saved = localStorage.getItem(storageKey);
+      if (saved && SUPPORTED_LANGS.includes(saved)) return saved;
+    } catch (e) {}
+
+    const rawCandidates = [];
+    if (Array.isArray(navigator.languages) && navigator.languages.length > 0) {
+      rawCandidates.push(...navigator.languages);
+    }
+    if (navigator.language) {
+      rawCandidates.push(navigator.language);
+    }
+
+    if (rawCandidates.length === 0) return 'ja';
+
+    for (let i = 0; i < rawCandidates.length; i++) {
+      const tag = String(rawCandidates[i] || '').trim().toLowerCase();
+      if (!tag) continue;
+      if (tag === 'ja' || tag.startsWith('ja-')) return 'ja';
+      if (tag === 'zh' || tag.startsWith('zh-')) {
+        if (tag.includes('hant') || tag.includes('-tw') || tag.includes('-hk') || tag.includes('-mo')) {
+          return 'zh-TW';
+        }
+        return 'zh-CN';
+      }
+      if (tag === 'en' || tag.startsWith('en-')) return 'en';
+      // 4言語以外の言語（韓国語・欧州言語等）が最優先の場合は英語へフォールバック
+      return 'en';
+    }
+    return 'ja';
+  }
+
+  let currentLang = resolveInitialLang('app_lang');
 
   // ★ スタッフ・管理者（オーナー）認証状態とキャッシュ
   let isStaffUser = false;
@@ -98,13 +144,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   let inFlightSaveCount = 0;
 
   // ==========================================
-  // ★ 匿名行動分析（トレーサー）用 状態管理＆非同期バッファ
+  // ★ JST時刻ヘルパー・LIFF入力キャッシュ（自動延長・CO時自動クリア）・当日CI送信済み管理
   // ==========================================
-  let traceLevel = 0; // check_status でサーバー側の TRACE_LEVEL を受け取る
-  let currentTrackedFacility = 'UNSELECTED';
-  let lastTrackedStepCode = '';
-  let traceQueue = [];
-  let traceFlushTimer = null;
+  const STAY_CACHE_KEY = 'sh_liff_stay_cache';
+  const CI_SENT_KEY = 'sh_liff_ci_sent';
 
   function getTodayDateString() {
     const now = new Date();
@@ -113,6 +156,171 @@ document.addEventListener('DOMContentLoaded', async () => {
     const d = String(now.getDate()).padStart(2, '0');
     return `${y}-${m}-${d}`;
   }
+
+  // 海外タイムゾーン設定端末でも正確に日本時間（北軽井沢基準）の日付・時刻を取得
+  function getJstNowParts() {
+    const now = new Date();
+    const jst = new Date(now.getTime() + (now.getTimezoneOffset() + 540) * 60000);
+    const y = jst.getFullYear();
+    const m = String(jst.getMonth() + 1).padStart(2, '0');
+    const d = String(jst.getDate()).padStart(2, '0');
+    return {
+      dateStr: `${y}-${m}-${d}`,
+      hour: jst.getHours(),
+      minute: jst.getMinutes()
+    };
+  }
+
+  function getStayCacheTtlMs() {
+    const days = Math.max(1, Math.min(30, parseInt(GUEST_UX.stayCacheTtlDays, 10) || 7));
+    return days * 24 * 60 * 60 * 1000;
+  }
+
+  function saveStayCache(guestName, facilityName) {
+    try {
+      const cleanName = String(guestName || '').trim().substring(0, 50);
+      const canonicalFac = getCanonicalFacilityName(facilityName);
+      if (!cleanName || !canonicalFac) return;
+      const payload = {
+        name: cleanName,
+        facility: canonicalFac,
+        updatedAt: Date.now()
+      };
+      localStorage.setItem(STAY_CACHE_KEY, JSON.stringify(payload));
+      localStorage.removeItem('guest_name'); // 旧無期限キーをクリーンアップ
+    } catch (e) {}
+  }
+
+  // 有効期限内のキャッシュを取得し、利用のたびに有効期限を自動延長（スライディングTTL）
+  function getValidStayCache() {
+    try {
+      const raw = localStorage.getItem(STAY_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.name || !parsed.facility || !parsed.updatedAt) {
+        localStorage.removeItem(STAY_CACHE_KEY);
+        return null;
+      }
+      if ((Date.now() - Number(parsed.updatedAt)) > getStayCacheTtlMs()) {
+        localStorage.removeItem(STAY_CACHE_KEY);
+        return null;
+      }
+      const canonicalFac = getCanonicalFacilityName(parsed.facility);
+      const facExists = (APP_CONFIG.facilities['ja'] || []).some(f => f.name === canonicalFac);
+      if (!facExists) {
+        localStorage.removeItem(STAY_CACHE_KEY);
+        return null;
+      }
+      // 最終利用時刻を自動延長
+      parsed.facility = canonicalFac;
+      parsed.updatedAt = Date.now();
+      localStorage.setItem(STAY_CACHE_KEY, JSON.stringify(parsed));
+      return { name: String(parsed.name), facility: canonicalFac };
+    } catch (e) {
+      try { localStorage.removeItem(STAY_CACHE_KEY); } catch (_) {}
+      return null;
+    }
+  }
+
+  function clearStayCache() {
+    try {
+      localStorage.removeItem(STAY_CACHE_KEY);
+      localStorage.removeItem('guest_name');
+    } catch (e) {}
+  }
+
+  function markTodayCheckInSent(facilityName) {
+    try {
+      const canonicalFac = getCanonicalFacilityName(facilityName);
+      const jst = getJstNowParts();
+      localStorage.setItem(CI_SENT_KEY, JSON.stringify({
+        date: jst.dateStr,
+        facility: canonicalFac
+      }));
+    } catch (e) {}
+  }
+
+  function isTodayCheckInAlreadySent(facilityName) {
+    if (!GUEST_UX.enableDuplicateCheckinGuard) return false;
+    try {
+      const raw = localStorage.getItem(CI_SENT_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw);
+      const jst = getJstNowParts();
+      const canonicalFac = getCanonicalFacilityName(facilityName);
+      if (!parsed || parsed.date !== jst.dateStr) {
+        localStorage.removeItem(CI_SENT_KEY);
+        return false;
+      }
+      return parsed.facility === canonicalFac;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function clearTodayCheckInSent() {
+    try { localStorage.removeItem(CI_SENT_KEY); } catch (e) {}
+  }
+
+  // ==========================================
+  // ★ カスタム確認モーダル（XSS完全エスケープ・赤字警告ボックス対応）
+  // ==========================================
+  function showActionConfirmModal(opts) {
+    return new Promise((resolve) => {
+      const existing = document.getElementById('sh-confirm-modal-overlay');
+      if (existing) existing.remove();
+
+      const overlay = document.createElement('div');
+      overlay.id = 'sh-confirm-modal-overlay';
+      overlay.className = 'modal-overlay';
+
+      const targetHtml = opts.targetText
+        ? `<div class="modal-target-box">${escapeHtml(opts.targetText)}</div>`
+        : '';
+      const warningHtml = opts.warningText
+        ? `<div class="modal-warning-box">${escapeHtml(opts.warningText)}</div>`
+        : '';
+      const infoHtml = opts.infoText
+        ? `<div class="modal-info-box">${escapeHtml(opts.infoText)}</div>`
+        : '';
+
+      overlay.innerHTML = `
+        <div class="modal-box" role="dialog" aria-modal="true">
+          <h3 class="modal-title">${escapeHtml(opts.title || '')}</h3>
+          ${targetHtml}
+          <div class="modal-body">${escapeHtml(opts.bodyText || '')}</div>
+          ${warningHtml}
+          ${infoHtml}
+          <div class="modal-actions">
+            <button type="button" class="modal-btn-cancel" id="sh-modal-cancel">${escapeHtml(opts.cancelLabel || t('modalCancelBtn'))}</button>
+            <button type="button" class="modal-btn-confirm" id="sh-modal-confirm">${escapeHtml(opts.confirmLabel || t('modalConfirmSendBtn'))}</button>
+          </div>
+        </div>
+      `;
+
+      const cleanup = (result) => {
+        overlay.remove();
+        resolve(result);
+      };
+
+      overlay.addEventListener('click', (e) => {
+        if (e.target === overlay) cleanup(false);
+      });
+
+      document.body.appendChild(overlay);
+      document.getElementById('sh-modal-cancel').addEventListener('click', () => cleanup(false));
+      document.getElementById('sh-modal-confirm').addEventListener('click', () => cleanup(true));
+    });
+  }
+
+  // ==========================================
+  // ★ 匿名行動分析（トレーサー）用 状態管理＆非同期バッファ
+  // ==========================================
+  let traceLevel = 0; // check_status でサーバー側の TRACE_LEVEL を受け取る
+  let currentTrackedFacility = 'UNSELECTED';
+  let lastTrackedStepCode = '';
+  let traceQueue = [];
+  let traceFlushTimer = null;
 
   // セッションID（30分無操作で新規発行）と日跨ぎリピート判定メタデータの取得
   function getTraceSessionAndMeta() {
@@ -362,6 +570,27 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
+  // 滞在中画面の最上部に常時表示する滞在情報＆ワンタップ変更バー（誤施設通知の安全装置）
+  function renderStayInfoBarHtml(guestName, facilityName) {
+    const locFacName = getLocalizedFacilityName(facilityName);
+    const guestDisplayName = formatGuestDisplayName(guestName);
+    return `
+      <div class="stay-info-bar">
+        <span class="stay-info-text">🏠 ${escapeHtml(locFacName)} ／ ${escapeHtml(guestDisplayName)}</span>
+        <button type="button" class="stay-info-change-btn" id="btn-change-stay-info">${escapeHtml(t('stayInfoChangeBtn'))}</button>
+      </div>
+    `;
+  }
+
+  function bindStayInfoChangeEvent(guestName) {
+    const changeBtn = document.getElementById('btn-change-stay-info');
+    if (changeBtn) {
+      changeBtn.addEventListener('click', () => {
+        renderGuestNameForm(guestName);
+      });
+    }
+  }
+
   function closeApp() {
     flushTraceQueue(true);
     liff.closeWindow();
@@ -437,6 +666,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     } catch (e) {}
     return false;
   }
+
+  // ローディング文言も初期自動判定言語に同期
+  loading.innerText = t('loading');
 
   try {
     await liff.init({ liffId: APP_CONFIG.LIFF_ID });
@@ -793,7 +1025,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             <span>🧪 OTAポータル 5項目認証テスト</span>
           </div>
           <div class="admin-desc">
-            実際の予約データと衝突しない「30分間限定のテスト用5項目条件」を発行します。Webポータル画面のログイン確認に使えます。
+            実際の予約データと衝突しない「30分間限定のテスト用5項目条件」を発行します。Webポータル画面のログイン確認に使えます（テスト認証時は行動ログへ一切記録されません）。
           </div>
           <button class="btn btn-primary" id="btn-start-otatest" style="padding:12px; font-size:14px;">🧪 テスト用予約条件を新しく発行する (30分間有効)</button>
           ${tbBoxHtml}
@@ -1921,7 +2153,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     `;
     bindLangSelectorEvents(renderGuestTopMenu);
 
-    document.getElementById('btn-during-stay').addEventListener('click', renderGuestNameForm);
+    // 有効な滞在キャッシュ（TTL内）がある場合は氏名・施設入力をスキップして滞在中アクション画面へ直行
+    document.getElementById('btn-during-stay').addEventListener('click', () => {
+      const cachedStay = getValidStayCache();
+      if (cachedStay) {
+        renderGuestActionMenu(cachedStay.name, cachedStay.facility);
+      } else {
+        renderGuestNameForm();
+      }
+    });
     document.getElementById('btn-route-access').addEventListener('click', renderRouteAccessMenu);
     document.getElementById('btn-virtual-tour-guest').addEventListener('click', () => renderVirtualTourMenu('guest'));
     document.getElementById('btn-back').addEventListener('click', renderTopMenu);
@@ -2020,27 +2260,28 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   // ==========================================
-  // 【階層③〜】宿泊ゲスト向けフロー（多言語敬称・設定マスタ参照統一済）
+  // 【階層③〜】宿泊ゲスト向けフロー（入力キャッシュ・変更バー・確認モーダル対応済）
   // ==========================================
-  function renderGuestNameForm() {
+  function renderGuestNameForm(prefillName = null) {
     trackStep('VIEW_NAME_INPUT', 0);
 
-    const savedName = localStorage.getItem('guest_name') || '';
+    const cachedStay = getValidStayCache();
+    const initialName = (prefillName !== null && prefillName !== undefined)
+      ? prefillName
+      : (cachedStay ? cachedStay.name : (localStorage.getItem('guest_name') || ''));
 
     appContent.innerHTML = `
       ${renderLangSelectorHtml()}
       <h2>${t('namePrompt')}</h2>
-      <input type="text" id="guest-name-input" class="input-field" placeholder="${escapeHtml(t('namePlaceholder'))}" value="${escapeHtml(savedName)}" maxlength="50" required>
+      <input type="text" id="guest-name-input" class="input-field" placeholder="${escapeHtml(t('namePlaceholder'))}" value="${escapeHtml(initialName)}" maxlength="50" required>
       <button class="btn btn-primary" id="btn-next">${t('next')}</button>
       <button class="btn btn-secondary" id="btn-back">${t('back')}</button>
     `;
-    bindLangSelectorEvents(renderGuestNameForm);
+    bindLangSelectorEvents(renderGuestNameForm, prefillName);
 
     document.getElementById('btn-next').addEventListener('click', () => {
       const name = document.getElementById('guest-name-input').value.trim();
       if (!name) return alert(t('nameAlert'));
-
-      localStorage.setItem('guest_name', name);
       renderGuestFacilitySelect(name);
     });
 
@@ -2068,72 +2309,99 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.querySelectorAll('.btn-facility').forEach(btn => {
       btn.addEventListener('click', (e) => {
         const facilityName = e.currentTarget.getAttribute('data-name');
-        renderGuestActionMenu(guestName, facilityName);
+        const canonicalFac = getCanonicalFacilityName(facilityName);
+        saveStayCache(guestName, canonicalFac);
+        renderGuestActionMenu(guestName, canonicalFac);
       });
     });
-    document.getElementById('btn-back').addEventListener('click', renderGuestNameForm);
+    document.getElementById('btn-back').addEventListener('click', () => renderGuestNameForm(guestName));
   }
 
   function renderGuestActionMenu(guestName, facilityName) {
-    trackStep('VIEW_GUEST_ACTION', 0, facilityName);
+    const canonicalFac = getCanonicalFacilityName(facilityName);
+    trackStep('VIEW_GUEST_ACTION', 0, canonicalFac);
 
-    const locFacName = getLocalizedFacilityName(facilityName);
+    const locFacName = getLocalizedFacilityName(canonicalFac);
     const guestDisplayName = formatGuestDisplayName(guestName);
 
     appContent.innerHTML = `
       ${renderLangSelectorHtml()}
+      ${renderStayInfoBarHtml(guestName, canonicalFac)}
       <h2>【${escapeHtml(locFacName)}】<br>${escapeHtml(guestDisplayName)}<br>----<br>${t('selectGuestMenu')}</h2>
       <button class="btn btn-primary" id="btn-checkinout">${t('checkinout')}</button>
       <button class="btn btn-primary" id="btn-survey">${t('survey')}</button>
       <button class="btn btn-primary" id="btn-contact">${t('contact')}</button>
+      <button class="btn btn-secondary" id="btn-back-guest-top">${t('back')}</button>
       <button class="btn btn-danger" id="btn-close">${t('closeApp')}</button>
     `;
-    bindLangSelectorEvents(renderGuestActionMenu, guestName, facilityName);
+    bindLangSelectorEvents(renderGuestActionMenu, guestName, canonicalFac);
+    bindStayInfoChangeEvent(guestName);
 
-    document.getElementById('btn-checkinout').addEventListener('click', () => renderCheckInOutAction(guestName, facilityName));
+    document.getElementById('btn-checkinout').addEventListener('click', () => renderCheckInOutAction(guestName, canonicalFac));
     document.getElementById('btn-survey').addEventListener('click', () => {
-      trackStep('GOAL_SURVEY', 1, facilityName);
+      trackStep('GOAL_SURVEY', 1, canonicalFac);
       window.location.href = APP_CONFIG.surveyUrls[currentLang] || APP_CONFIG.surveyUrls['ja'];
     });
-    document.getElementById('btn-contact').addEventListener('click', () => renderGuestContactCategory(guestName, facilityName));
+    document.getElementById('btn-contact').addEventListener('click', () => renderGuestContactCategory(guestName, canonicalFac));
+    document.getElementById('btn-back-guest-top').addEventListener('click', renderGuestTopMenu);
     document.getElementById('btn-close').addEventListener('click', closeApp);
   }
 
   function renderCheckInOutAction(guestName, facilityName) {
-    trackStep('VIEW_CHECKINOUT_SELECT', 0, facilityName);
+    const canonicalFac = getCanonicalFacilityName(facilityName);
+    trackStep('VIEW_CHECKINOUT_SELECT', 0, canonicalFac);
 
-    const locFacName = getLocalizedFacilityName(facilityName);
+    const locFacName = getLocalizedFacilityName(canonicalFac);
     const guestDisplayName = formatGuestDisplayName(guestName);
+    const alreadySentCi = isTodayCheckInAlreadySent(canonicalFac);
+    const ciBtnClass = alreadySentCi ? 'btn btn-sent-soft' : 'btn btn-primary';
+    const ciBtnLabel = alreadySentCi ? t('ciAlreadySentBtn') : t('checkInBtn');
 
     appContent.innerHTML = `
       ${renderLangSelectorHtml()}
+      ${renderStayInfoBarHtml(guestName, canonicalFac)}
       <h2>【${escapeHtml(locFacName)}】<br>${escapeHtml(guestDisplayName)}<br>${t('selectAction')}</h2>
-      <button class="btn btn-primary" id="btn-in">${t('checkInBtn')}</button>
-      <button class="btn btn-primary" id="btn-out">${t('checkOutBtn')}</button>
-      <button class="btn btn-secondary" id="btn-back">${t('back')}</button>
+      <button class="${ciBtnClass}" id="btn-in">${escapeHtml(ciBtnLabel)}</button>
+      <button class="btn btn-primary" id="btn-out">${escapeHtml(t('checkOutBtn'))}</button>
+      <button class="btn btn-secondary" id="btn-back">${escapeHtml(t('back'))}</button>
     `;
-    bindLangSelectorEvents(renderCheckInOutAction, guestName, facilityName);
+    bindLangSelectorEvents(renderCheckInOutAction, guestName, canonicalFac);
+    bindStayInfoChangeEvent(guestName);
 
-    const submitAction = async (actionText, actionLogText) => {
-      const confirmMsg = `【${locFacName}】\n${guestDisplayName}\n\n「${actionText}」\n\n${t('confirmSend')}`;
-      if (!confirm(confirmMsg)) return;
+    const submitAction = async (isCheckIn, actionLogText) => {
+      const jstNow = getJstNowParts();
+      const startHour = parseInt(GUEST_UX.checkinStartHour, 10) || 15;
+      const isEarlyCheckIn = isCheckIn && GUEST_UX.enableCheckinTimeWarning && (jstNow.hour < startHour);
+
+      const modalOpts = {
+        title: isCheckIn ? t('ciConfirmTitle') : t('coConfirmTitle'),
+        targetText: `【${locFacName}】\n${guestDisplayName}`,
+        bodyText: isCheckIn ? t('ciConfirmBody') : t('coConfirmBody'),
+        warningText: isEarlyCheckIn ? t('ciEarlyTimeWarning').replace('{hour}', String(startHour)) : '',
+        infoText: (isCheckIn && alreadySentCi) ? t('ciResendNotice') : ''
+      };
+
+      const confirmed = await showActionConfirmModal(modalOpts);
+      if (!confirmed) return;
 
       loading.innerText = t('loading');
       loading.classList.remove('hidden');
 
-      const res = await sendToGAS("guest", facilityName, guestName, actionLogText, currentLang, {
+      const res = await sendToGAS("guest", canonicalFac, guestName, actionLogText, currentLang, {
         screen: 'checkInOut',
         guestName,
-        facilityName
+        facilityName: canonicalFac
       });
 
       loading.classList.add('hidden');
       if (!res || res.reauthing) return;
 
       if (res.ok) {
-        if (actionLogText === '到着・チェックイン(Checked-In)') {
-          trackStep('GOAL_CHECKIN', 1, facilityName);
-          if (isManualGuideFacility(facilityName)) {
+        if (isCheckIn) {
+          saveStayCache(guestName, canonicalFac);
+          markTodayCheckInSent(canonicalFac);
+          trackStep('GOAL_CHECKIN', 1, canonicalFac);
+          if (isManualGuideFacility(canonicalFac)) {
             let msgWelcome = t('ci_msg_welcome');
             // 日本語辞書には「{name}様」と既に様が入っているため二重敬称を防止し、他言語では敬称付き名を差し込む
             const welcomeName = (currentLang === 'ja') ? guestName : guestDisplayName;
@@ -2144,11 +2412,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             alert(`${t('ci_msg_staff_contact')}\n\n${t('ci_msg_wifi')}\n\n${t('ci_msg_contact_method')}`);
           }
         } else {
-          trackStep('GOAL_CHECKOUT', 1, facilityName);
-          // チェックアウト完了時もWebアプリ版と同じ多言語メッセージを出力
+          // チェックアウト完了時は滞在キャッシュと当日CIフラグを自動クリア（次回別棟宿泊時の誤通知防止）
+          clearStayCache();
+          clearTodayCheckInSent();
+          trackStep('GOAL_CHECKOUT', 1, canonicalFac);
           alert(t('co_msg_success'));
         }
-        renderGuestActionMenu(guestName, facilityName);
+        renderGuestActionMenu(guestName, canonicalFac);
       } else if (res.code === 'MAINTENANCE') {
         renderMaintenanceScreen();
       } else {
@@ -2156,16 +2426,18 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     };
 
-    document.getElementById('btn-in').addEventListener('click', () => submitAction(t('checkInBtn'), '到着・チェックイン(Checked-In)'));
-    document.getElementById('btn-out').addEventListener('click', () => submitAction(t('checkOutBtn'), '出発・チェックアウト(Checked-Out)'));
-    document.getElementById('btn-back').addEventListener('click', () => renderGuestActionMenu(guestName, facilityName));
+    document.getElementById('btn-in').addEventListener('click', () => submitAction(true, '到着・チェックイン(Checked-In)'));
+    document.getElementById('btn-out').addEventListener('click', () => submitAction(false, '出発・チェックアウト(Checked-Out)'));
+    document.getElementById('btn-back').addEventListener('click', () => renderGuestActionMenu(guestName, canonicalFac));
   }
 
   function renderGuestContactCategory(guestName, facilityName) {
-    trackStep('VIEW_CONTACT_CAT', 0, facilityName);
+    const canonicalFac = getCanonicalFacilityName(facilityName);
+    trackStep('VIEW_CONTACT_CAT', 0, canonicalFac);
 
     let html = `
       ${renderLangSelectorHtml()}
+      ${renderStayInfoBarHtml(guestName, canonicalFac)}
       <h2>${t('selectContactCat')}</h2>
     `;
     APP_CONFIG.contactCategories.forEach(cat => {
@@ -2175,34 +2447,38 @@ document.addEventListener('DOMContentLoaded', async () => {
     html += `<button class="btn btn-secondary" id="btn-back">${t('back')}</button>`;
 
     appContent.innerHTML = html;
-    bindLangSelectorEvents(renderGuestContactCategory, guestName, facilityName);
+    bindLangSelectorEvents(renderGuestContactCategory, guestName, canonicalFac);
+    bindStayInfoChangeEvent(guestName);
 
     document.querySelectorAll('.btn-cat').forEach(btn => {
       btn.addEventListener('click', (e) => {
         const categoryName = e.currentTarget.getAttribute('data-name');
-        renderGuestContactForm(guestName, facilityName, categoryName);
+        renderGuestContactForm(guestName, canonicalFac, categoryName);
       });
     });
-    document.getElementById('btn-back').addEventListener('click', () => renderGuestActionMenu(guestName, facilityName));
+    document.getElementById('btn-back').addEventListener('click', () => renderGuestActionMenu(guestName, canonicalFac));
   }
 
   function renderGuestContactForm(guestName, facilityName, categoryName, restoredText = '') {
-    trackStep('VIEW_CONTACT_FORM', 0, facilityName);
+    const canonicalFac = getCanonicalFacilityName(facilityName);
+    trackStep('VIEW_CONTACT_FORM', 0, canonicalFac);
 
     appContent.innerHTML = `
       ${renderLangSelectorHtml()}
+      ${renderStayInfoBarHtml(guestName, canonicalFac)}
       <h2>${escapeHtml(categoryName)}</h2>
       <textarea id="inquiry-text" class="input-field" placeholder="${escapeHtml(t('inquiryPlaceholder'))}" maxlength="1000">${escapeHtml(restoredText)}</textarea>
       <button class="btn btn-primary" id="btn-send">${t('sendLine')}</button>
       <button class="btn btn-secondary" id="btn-back">${t('back')}</button>
     `;
-    bindLangSelectorEvents(renderGuestContactForm, guestName, facilityName, categoryName);
+    bindLangSelectorEvents(renderGuestContactForm, guestName, canonicalFac, categoryName);
+    bindStayInfoChangeEvent(guestName);
 
     document.getElementById('btn-send').addEventListener('click', async () => {
       const text = document.getElementById('inquiry-text').value.trim();
       if (!text) return alert(t('inquiryAlert'));
 
-      const locFacName = getLocalizedFacilityName(facilityName);
+      const locFacName = getLocalizedFacilityName(canonicalFac);
       const guestDisplayName = formatGuestDisplayName(guestName);
       const messageToChat = `【${categoryName}】\n施設：${locFacName}\nお名前：${guestName} 様\n\n${text}`;
       const confirmPreview = `【${categoryName}】\n${locFacName}\n${guestDisplayName}\n\n${text}`;
@@ -2212,21 +2488,21 @@ document.addEventListener('DOMContentLoaded', async () => {
       try {
         if (liff.isInClient()) {
           await liff.sendMessages([{ type: "text", text: messageToChat }]);
-          trackStep('GOAL_INQUIRY_GUEST', 1, facilityName);
+          trackStep('GOAL_INQUIRY_GUEST', 1, canonicalFac);
           alert(t('inquirySuccess'));
         } else {
           loading.innerText = t('loading');
           loading.classList.remove('hidden');
           const res = await notifyToGAS(
             "pc_inquiry",
-            { category: categoryName, facilityName: facilityName, guestName: guestName, message: text },
-            { screen: 'guestContact', guestName, facilityName, categoryName, draftText: text }
+            { category: categoryName, facilityName: canonicalFac, guestName: guestName, message: text },
+            { screen: 'guestContact', guestName, facilityName: canonicalFac, categoryName, draftText: text }
           );
           loading.classList.add('hidden');
           if (!res || res.reauthing) return;
 
           if (res.ok) {
-            trackStep('GOAL_INQUIRY_GUEST', 1, facilityName);
+            trackStep('GOAL_INQUIRY_GUEST', 1, canonicalFac);
             alert(t('pcFallbackSuccess'));
           } else if (res.code === 'MAINTENANCE') {
             return renderMaintenanceScreen();
@@ -2234,13 +2510,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             return alert(t('sendFail') + (res.message || "(Error)"));
           }
         }
-        renderGuestActionMenu(guestName, facilityName);
+        renderGuestActionMenu(guestName, canonicalFac);
       } catch (err) {
         alert(`${t('sendFail')}${err.message}`);
       }
     });
 
-    document.getElementById('btn-back').addEventListener('click', () => renderGuestContactCategory(guestName, facilityName));
+    document.getElementById('btn-back').addEventListener('click', () => renderGuestContactCategory(guestName, canonicalFac));
   }
 
   // ==========================================

@@ -16,6 +16,14 @@ const APP_CONFIG = {
     "analytics": true         // 匿名行動トラッキング（トレーサー）
   },
 
+  // ▼ ゲストUX・誤送信防止設定（外販パッケージング準拠・設定層分離）
+  "guestUxConfig": {
+    "stayCacheTtlDays": 7,              // LIFF版：識別名・施設キャッシュ有効期限（最終利用から自動延長・CO送信時自動クリア）
+    "checkinStartHour": 15,             // チェックイン開始時刻（JST基準・この時刻未満のCI操作時は赤字警告を表示）
+    "enableCheckinTimeWarning": true,   // 15:00前チェックイン警告のON/OFF
+    "enableDuplicateCheckinGuard": true // 同日・同施設チェックインの二重送信ソフトガードON/OFF
+  },
+
   // ▼ 連携キーとURL
   "LIFF_ID": "2011150909-rbXdgDNt",
   "GAS_URL": "https://script.google.com/macros/s/AKfycbwMfBZIxZFhA8KFYR3JF044xyGi0cJaEwojsCYkviXoUFpL3IVf_XfuT9NYcbs0HgwtQg/exec",
@@ -406,7 +414,18 @@ const APP_CONFIG = {
       "guestNameNotice": "※こちらに記載いただくお名前はスタッフ向けの通知のみに利用され、データとして保存されることは一切ございません。(ご利用の端末のメモリに一時保存される可能性はございますが、当施設スタッフおよび第三者が参照することは仕組み上出来ません。)",
       "honorificFormat": "{name} 様",
       "privacyNotice": "※本サイトでは、入力・選択いただく情報の記録・保持は一切しておらず、また個人を特定可能なデータをシステムとして保有することもしておりません。",
-      "backToAuth": "認証画面へ戻る"
+      "backToAuth": "認証画面へ戻る",
+
+      "stayInfoChangeBtn": "変更",
+      "ciConfirmTitle": "チェックイン通知の確認",
+      "ciConfirmBody": "現地に到着されましたか？\nスタッフへ到着（チェックイン）を通知します。\n※ご到着前の事前操作はお控えください。",
+      "ciEarlyTimeWarning": "※チェックイン開始時刻（{hour}:00）前です。すでに現地へご到着の場合のみ送信してください。",
+      "ciAlreadySentBtn": "✅ 本日チェックイン通知済み（再送する）",
+      "ciResendNotice": "※本日すでにチェックイン通知を送信済みです。もう一度スタッフへ通知しますか？",
+      "coConfirmTitle": "チェックアウト通知の確認",
+      "coConfirmBody": "お忘れ物はありませんか？\nスタッフへご退荘（チェックアウト）を通知します。",
+      "modalConfirmSendBtn": "はい、通知する",
+      "modalCancelBtn": "キャンセル"
     },
     "en": {
       "loading": "Loading system...",
@@ -490,7 +509,18 @@ const APP_CONFIG = {
       "guestNameNotice": "*The name provided here is used solely for staff notifications and is never stored as data. (While it may be temporarily cached in your device's memory, by design, neither our staff nor any third parties can access or retain it.)",
       "honorificFormat": "Mr./Ms. {name}",
       "privacyNotice": "*This site does not record or retain any information entered or selected, nor does it hold any personally identifiable data within the system.",
-      "backToAuth": "Back to Verification"
+      "backToAuth": "Back to Verification",
+
+      "stayInfoChangeBtn": "Change",
+      "ciConfirmTitle": "Confirm Check-In Notification",
+      "ciConfirmBody": "Have you arrived at the property?\nThis will notify our staff of your arrival (check-in).\n*Please refrain from sending this prior to arrival.",
+      "ciEarlyTimeWarning": "*It is currently before standard check-in time ({hour}:00 JST). Please submit only if you have already arrived at the property.",
+      "ciAlreadySentBtn": "✅ Check-In Notified Today (Send Again)",
+      "ciResendNotice": "*You have already sent a check-in notification today. Would you like to notify our staff again?",
+      "coConfirmTitle": "Confirm Check-Out Notification",
+      "coConfirmBody": "Have you checked that nothing is left behind?\nThis will notify our staff of your departure (check-out).",
+      "modalConfirmSendBtn": "Yes, Notify Staff",
+      "modalCancelBtn": "Cancel"
     },
     "zh-TW": {
       "loading": "系統載入中...",
@@ -574,7 +604,18 @@ const APP_CONFIG = {
       "guestNameNotice": "※在此處填寫的姓名僅用於通知工作人員，絕不會作為資料儲存。（雖然可能會暫時儲存在您裝置的記憶體中，但按系統機制，本設施工作人員及第三方均無法存取或查閱。）",
       "honorificFormat": "{name} 先生/女士",
       "privacyNotice": "※本網站不會記錄或保留任何輸入或選擇的資訊，亦不在系統內保留任何可識別個人身分的資料。",
-      "backToAuth": "返回驗證畫面"
+      "backToAuth": "返回驗證畫面",
+
+      "stayInfoChangeBtn": "變更",
+      "ciConfirmTitle": "確認入住通知",
+      "ciConfirmBody": "請問您已經抵達別墅現場了嗎？\n送出後將通知工作人員您已抵達（辦理入住）。\n※請勿於抵達前提前操作。",
+      "ciEarlyTimeWarning": "※目前尚未到標準入住時間（{hour}:00）。僅限您已實際抵達現場時再行送出。",
+      "ciAlreadySentBtn": "✅ 今日已發送入住通知（重新發送）",
+      "ciResendNotice": "※今日已發送過入住通知。確定要再次通知工作人員嗎？",
+      "coConfirmTitle": "確認退房通知",
+      "coConfirmBody": "請確認沒有遺漏任何隨身物品。\n送出後將通知工作人員您已退房離開。",
+      "modalConfirmSendBtn": "是的，通知工作人員",
+      "modalCancelBtn": "取消"
     },
     "zh-CN": {
       "loading": "系统加载中...",
@@ -658,7 +699,18 @@ const APP_CONFIG = {
       "guestNameNotice": "※在此处填写的姓名仅用于通知工作人员，绝不会作为数据保存。（虽然可能会暂时存储在您设备的内存中，但按系统机制，本设施工作人员及第三方均无法访问或查阅。）",
       "honorificFormat": "{name} 先生/女士",
       "privacyNotice": "※本网站不会记录或保留任何输入或选择的信息，亦不在系统内保留任何可识别个人身份的资料。",
-      "backToAuth": "返回验证画面"
+      "backToAuth": "返回验证画面",
+
+      "stayInfoChangeBtn": "修改",
+      "ciConfirmTitle": "确认入住通知",
+      "ciConfirmBody": "请问您已经抵达别墅现场了吗？\n提交后将通知工作人员您已抵达（办理入住）。\n※请勿在抵达前提前操作。",
+      "ciEarlyTimeWarning": "※目前尚未到标准入住时间（{hour}:00）。仅限您已实际抵达现场时再行提交。",
+      "ciAlreadySentBtn": "✅ 今日已发送入住通知（重新发送）",
+      "ciResendNotice": "※今日已发送过入住通知。确定要再次通知工作人员吗？",
+      "coConfirmTitle": "确认退房通知",
+      "coConfirmBody": "请确认没有遗漏任何随身物品。\n提交后将通知工作人员您已退房离开。",
+      "modalConfirmSendBtn": "是的，通知工作人员",
+      "modalCancelBtn": "取消"
     }
   }
 };

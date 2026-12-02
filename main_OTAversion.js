@@ -17,6 +17,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     analytics: true
   }, APP_CONFIG.modules || {});
 
+  // ゲストUX・誤送信防止設定（config.js から取得・未定義時フォールバック付き）
+  const GUEST_UX = Object.assign({
+    stayCacheTtlDays: 7,
+    checkinStartHour: 15,
+    enableCheckinTimeWarning: true,
+    enableDuplicateCheckinGuard: true
+  }, APP_CONFIG.guestUxConfig || {});
+
   // OTA 5項目認証画面の表示・注意喚起設定（未定義時は既存互換値へフォールバック）
   const OTA_AUTH_OPTS = Object.assign({
     maxNights: 10,
@@ -26,7 +34,45 @@ document.addEventListener('DOMContentLoaded', async () => {
     alertTriggerChannelIds: ['cotte']
   }, APP_CONFIG.otaAuthOptions || {});
 
-  let currentLang = localStorage.getItem('ota_app_lang') || 'ja';
+  // ==========================================
+  // ★ 初期言語の自動判定（手動選択優先 → OS言語自動判定 → 未対応言語はENフォールバック）
+  // ==========================================
+  const SUPPORTED_LANGS = ['ja', 'en', 'zh-TW', 'zh-CN'];
+
+  function resolveInitialLang(storageKey) {
+    try {
+      const saved = localStorage.getItem(storageKey);
+      if (saved && SUPPORTED_LANGS.includes(saved)) return saved;
+    } catch (e) {}
+
+    const rawCandidates = [];
+    if (Array.isArray(navigator.languages) && navigator.languages.length > 0) {
+      rawCandidates.push(...navigator.languages);
+    }
+    if (navigator.language) {
+      rawCandidates.push(navigator.language);
+    }
+
+    if (rawCandidates.length === 0) return 'ja';
+
+    for (let i = 0; i < rawCandidates.length; i++) {
+      const tag = String(rawCandidates[i] || '').trim().toLowerCase();
+      if (!tag) continue;
+      if (tag === 'ja' || tag.startsWith('ja-')) return 'ja';
+      if (tag === 'zh' || tag.startsWith('zh-')) {
+        if (tag.includes('hant') || tag.includes('-tw') || tag.includes('-hk') || tag.includes('-mo')) {
+          return 'zh-TW';
+        }
+        return 'zh-CN';
+      }
+      if (tag === 'en' || tag.startsWith('en-')) return 'en';
+      // 4言語以外の言語（韓国語・欧州言語等）が最優先の場合は英語へフォールバック
+      return 'en';
+    }
+    return 'ja';
+  }
+
+  let currentLang = resolveInitialLang('ota_app_lang');
 
   let clientId = localStorage.getItem('ota_client_id');
   if (!clientId) {
@@ -63,23 +109,16 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // ==========================================
   // ★ 匿名行動トラッキング（トレーサー）制御変数＆ヘルパー
+  //    ※ テスト予約ログイン時は VIEW_OTA_AUTH を含め完全0件破棄
   // ==========================================
   let traceLevel = 0; // GASの check_status から受け取る (0:OFF, 1:Goalのみ, 2:標準全画面, 3:通知付)
+  let isTestSession = false; // サーバー署名トークンでテスト予約と判定されたセッションは完全除外
   let currentTrackedFacility = 'UNSELECTED';
   let traceBuffer = [];
   let traceFlushTimer = null;
   const SESSION_TIMEOUT_MS = 30 * 60 * 1000; // 30分無操作で新セッション採番
 
-  function getJstDateString() {
-    const now = new Date();
-    const jst = new Date(now.getTime() + (now.getTimezoneOffset() + 540) * 60000);
-    const y = jst.getFullYear();
-    const m = String(jst.getMonth() + 1).padStart(2, '0');
-    const d = String(jst.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  }
-
-  function getJstTimestampString() {
+  function getJstNowParts() {
     const now = new Date();
     const jst = new Date(now.getTime() + (now.getTimezoneOffset() + 540) * 60000);
     const y = jst.getFullYear();
@@ -88,7 +127,29 @@ document.addEventListener('DOMContentLoaded', async () => {
     const hh = String(jst.getHours()).padStart(2, '0');
     const mm = String(jst.getMinutes()).padStart(2, '0');
     const ss = String(jst.getSeconds()).padStart(2, '0');
-    return `${y}-${m}-${d} ${hh}:${mm}:${ss}`;
+    return {
+      dateStr: `${y}-${m}-${d}`,
+      timestampStr: `${y}-${m}-${d} ${hh}:${mm}:${ss}`,
+      hour: jst.getHours(),
+      minute: jst.getMinutes()
+    };
+  }
+
+  function getJstDateString() {
+    return getJstNowParts().dateStr;
+  }
+
+  function getJstTimestampString() {
+    return getJstNowParts().timestampStr;
+  }
+
+  // 待機中のトレースイベントを一切送信せずに即時破棄（テスト予約認証通過時用）
+  function discardTraceBuffer() {
+    if (traceFlushTimer) {
+      clearTimeout(traceFlushTimer);
+      traceFlushTimer = null;
+    }
+    traceBuffer = [];
   }
 
   // セッションID・シーケンス番号・日跨ぎセグメントの取得と更新
@@ -166,7 +227,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // ステップ記録関数（isGoal: 0=画面遷移, 1=完遂アクション）
   function trackStep(stepCode, isGoal = 0, facilityOverride = null) {
-    if (!MODULES.analytics || !traceLevel || traceLevel <= 0 || adminKey) return;
+    if (!MODULES.analytics || !traceLevel || traceLevel <= 0 || adminKey || isTestSession) return;
     // LEVEL 1 の場合は完遂アクション(isGoal=1)およびOTA認証成否のみを記録し、中間画面遷移は省略
     const isAuthMilestone = (stepCode === 'PASS_OTA_AUTH' || stepCode === 'FAIL_OTA_AUTH');
     if (traceLevel === 1 && !isGoal && !isAuthMilestone) return;
@@ -194,7 +255,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       isGoal: isGoal ? 1 : 0
     });
 
-    // 完遂アクションまたは認証イベント時は即時送信、それ以外の画面遷移は3秒デバウンスで一括送信
+    // ★ VIEW_OTA_AUTH はテスト予約ログイン時の完全0件破棄を実現するため、認証成否確定または画面離脱まで3秒自動送信を保留
+    if (stepCode === 'VIEW_OTA_AUTH') {
+      return;
+    }
+
+    // 完遂アクションまたは認証イベント時は即時送信（保留していた VIEW_OTA_AUTH も一緒に送信）
     if (isGoal || isAuthMilestone) {
       flushTraceBuffer(false);
     } else {
@@ -211,7 +277,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       clearTimeout(traceFlushTimer);
       traceFlushTimer = null;
     }
-    if (!MODULES.analytics || !traceLevel || traceLevel <= 0 || traceBuffer.length === 0 || adminKey) return;
+    if (!MODULES.analytics || !traceLevel || traceLevel <= 0 || traceBuffer.length === 0 || adminKey || isTestSession) return;
 
     const eventsToSend = traceBuffer.slice();
     traceBuffer = [];
@@ -239,7 +305,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }).catch(() => {});
   }
 
-  // タブ閉じ・画面スリープ・別アプリ切り替え時に未送信ログを確実にフラッシュ
+  // タブ閉じ・画面スリープ・別アプリ切り替え時に未送信ログ（認証画面離脱を含む）を確実にフラッシュ
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
       flushTraceBuffer(true);
@@ -248,6 +314,94 @@ document.addEventListener('DOMContentLoaded', async () => {
   window.addEventListener('pagehide', () => {
     flushTraceBuffer(true);
   });
+
+  // ==========================================
+  // ★ 当日チェックイン送信済みソフトガード（日付＋施設名のみ・ゲスト氏名は一切保存しない）
+  // ==========================================
+  const OTA_CI_SENT_KEY = 'ota_ci_sent';
+
+  function markTodayCheckInSent(facilityName) {
+    try {
+      const canonicalFac = getCanonicalFacilityName(facilityName);
+      const jst = getJstNowParts();
+      localStorage.setItem(OTA_CI_SENT_KEY, JSON.stringify({
+        date: jst.dateStr,
+        facility: canonicalFac
+      }));
+    } catch (e) {}
+  }
+
+  function isTodayCheckInAlreadySent(facilityName) {
+    if (!GUEST_UX.enableDuplicateCheckinGuard) return false;
+    try {
+      const raw = localStorage.getItem(OTA_CI_SENT_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw);
+      const jst = getJstNowParts();
+      const canonicalFac = getCanonicalFacilityName(facilityName);
+      if (!parsed || parsed.date !== jst.dateStr) {
+        localStorage.removeItem(OTA_CI_SENT_KEY);
+        return false;
+      }
+      return parsed.facility === canonicalFac;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function clearTodayCheckInSent() {
+    try { localStorage.removeItem(OTA_CI_SENT_KEY); } catch (e) {}
+  }
+
+  // ==========================================
+  // ★ カスタム確認モーダル（XSS完全エスケープ・赤字警告ボックス対応）
+  // ==========================================
+  function showActionConfirmModal(opts) {
+    return new Promise((resolve) => {
+      const existing = document.getElementById('sh-confirm-modal-overlay');
+      if (existing) existing.remove();
+
+      const overlay = document.createElement('div');
+      overlay.id = 'sh-confirm-modal-overlay';
+      overlay.className = 'modal-overlay';
+
+      const targetHtml = opts.targetText
+        ? '<div class="modal-target-box">' + escapeHtml(opts.targetText) + '</div>'
+        : '';
+      const warningHtml = opts.warningText
+        ? '<div class="modal-warning-box">' + escapeHtml(opts.warningText) + '</div>'
+        : '';
+      const infoHtml = opts.infoText
+        ? '<div class="modal-info-box">' + escapeHtml(opts.infoText) + '</div>'
+        : '';
+
+      overlay.innerHTML =
+        '<div class="modal-box" role="dialog" aria-modal="true">' +
+          '<h3 class="modal-title">' + escapeHtml(opts.title || '') + '</h3>' +
+          targetHtml +
+          '<div class="modal-body">' + escapeHtml(opts.bodyText || '') + '</div>' +
+          warningHtml +
+          infoHtml +
+          '<div class="modal-actions">' +
+            '<button type="button" class="modal-btn-cancel" id="sh-modal-cancel">' + escapeHtml(opts.cancelLabel || t('modalCancelBtn')) + '</button>' +
+            '<button type="button" class="modal-btn-confirm" id="sh-modal-confirm">' + escapeHtml(opts.confirmLabel || t('modalConfirmSendBtn')) + '</button>' +
+          '</div>' +
+        '</div>';
+
+      const cleanup = (result) => {
+        overlay.remove();
+        resolve(result);
+      };
+
+      overlay.addEventListener('click', (e) => {
+        if (e.target === overlay) cleanup(false);
+      });
+
+      document.body.appendChild(overlay);
+      document.getElementById('sh-modal-cancel').addEventListener('click', () => cleanup(false));
+      document.getElementById('sh-modal-confirm').addEventListener('click', () => cleanup(true));
+    });
+  }
 
   // ==========================================
   // 基本ユーティリティ・マスタ参照ヘルパー関数群
@@ -362,6 +516,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     alert(currentLang === 'ja' ? 'ブラウザのタブを閉じて画面を終了してください。' : 'Please close this browser tab to exit.');
   }
 
+  // ローディング文言も初期自動判定言語に同期
+  loading.innerText = t('loading');
+
   // ==========================================
   // 起動時ステータス確認（check_status）
   // ==========================================
@@ -385,8 +542,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
     const result = await response.json();
 
-    // サーバー側から指定されたトレース粒度（0〜3）を反映
-    traceLevel = MODULES.analytics ? Number(result.traceLevel || 0) : 0;
+    // テスト予約トークン保持中の再アクセス時は最初から完全トレース停止
+    if (result.isTestSession) {
+      isTestSession = true;
+      traceLevel = 0;
+      discardTraceBuffer();
+    } else {
+      isTestSession = false;
+      traceLevel = MODULES.analytics ? Number(result.traceLevel || 0) : 0;
+    }
 
     loading.classList.add('hidden');
     appContent.classList.remove('hidden');
@@ -437,7 +601,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   function renderOtaAuthForm() {
     trackStep('VIEW_OTA_AUTH', 0);
 
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getJstDateString();
 
     let facilityOptions = '';
     const facilities = APP_CONFIG.facilities[currentLang] || APP_CONFIG.facilities['ja'];
@@ -577,7 +741,15 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (result.status === 'success') {
           saveOtaToken(result.otaToken || '');
           const confirmedFac = result.facility || canonicalFacility;
-          trackStep('PASS_OTA_AUTH', 0, confirmedFac);
+
+          // ★ テスト予約での認証通過時は、保留していた VIEW_OTA_AUTH ごと即時破棄し以降の計測を完全停止
+          if (result.isTestSession) {
+            isTestSession = true;
+            traceLevel = 0;
+            discardTraceBuffer();
+          } else {
+            trackStep('PASS_OTA_AUTH', 0, confirmedFac);
+          }
           renderGuestNameInputStep(confirmedFac);
         } else if (result.status === 'locked') {
           trackStep('FAIL_OTA_AUTH', 0, canonicalFacility);
@@ -758,36 +930,53 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.getElementById('btn-back').addEventListener('click', () => renderGuestTopMenu(rawGuestName, facilityName));
   }
 
-  // チェックイン・チェックアウト処理
+  // チェックイン・チェックアウト処理（カスタム確認モーダル・15時前警告・当日二重送信ソフトガード対応）
   function renderCheckInOutAction(rawGuestName, facilityName) {
-    trackStep('VIEW_CHECKINOUT_SELECT', 0, facilityName);
+    const canonicalFac = getCanonicalFacilityName(facilityName);
+    trackStep('VIEW_CHECKINOUT_SELECT', 0, canonicalFac);
 
-    const locFacName = getLocalizedFacilityName(facilityName);
+    const locFacName = getLocalizedFacilityName(canonicalFac);
     const guestDisplayName = formatGuestDisplayName(rawGuestName);
+    const alreadySentCi = isTodayCheckInAlreadySent(canonicalFac);
+    const ciBtnClass = alreadySentCi ? 'btn btn-sent-soft' : 'btn btn-primary';
+    const ciBtnLabel = alreadySentCi ? t('ciAlreadySentBtn') : t('checkInBtn');
 
     appContent.innerHTML = '\
       ' + renderLangSelectorHtml() + '\
       <h2>【' + escapeHtml(locFacName) + '】<br>' + escapeHtml(guestDisplayName) + '<br>' + t('selectAction') + '</h2>\
-      <button class="btn btn-primary" id="btn-in">' + t('checkInBtn') + '</button>\
-      <button class="btn btn-primary" id="btn-out">' + t('checkOutBtn') + '</button>\
-      <button class="btn btn-secondary" id="btn-back">' + t('back') + '</button>\
+      <button class="' + ciBtnClass + '" id="btn-in">' + escapeHtml(ciBtnLabel) + '</button>\
+      <button class="btn btn-primary" id="btn-out">' + escapeHtml(t('checkOutBtn')) + '</button>\
+      <button class="btn btn-secondary" id="btn-back">' + escapeHtml(t('back')) + '</button>\
     ';
-    bindLangSelectorEvents(renderCheckInOutAction, rawGuestName, facilityName);
+    bindLangSelectorEvents(renderCheckInOutAction, rawGuestName, canonicalFac);
 
-    const submitAction = async (actionText, actionLogText) => {
-      const confirmMsg = '【' + locFacName + '】\n' + guestDisplayName + '\n\n「' + actionText + '」\n\n' + t('confirmSend');
-      if (!confirm(confirmMsg)) return;
+    const submitAction = async (isCheckIn, actionLogText) => {
+      const jstNow = getJstNowParts();
+      const startHour = parseInt(GUEST_UX.checkinStartHour, 10) || 15;
+      const isEarlyCheckIn = isCheckIn && GUEST_UX.enableCheckinTimeWarning && (jstNow.hour < startHour);
+
+      const modalOpts = {
+        title: isCheckIn ? t('ciConfirmTitle') : t('coConfirmTitle'),
+        targetText: '【' + locFacName + '】\n' + guestDisplayName,
+        bodyText: isCheckIn ? t('ciConfirmBody') : t('coConfirmBody'),
+        warningText: isEarlyCheckIn ? t('ciEarlyTimeWarning').replace('{hour}', String(startHour)) : '',
+        infoText: (isCheckIn && alreadySentCi) ? t('ciResendNotice') : ''
+      };
+
+      const confirmed = await showActionConfirmModal(modalOpts);
+      if (!confirmed) return;
 
       loading.innerText = t('loading');
       loading.classList.remove('hidden');
 
-      const res = await sendToGAS('guest', facilityName, rawGuestName, actionLogText, currentLang);
+      const res = await sendToGAS('guest', canonicalFac, rawGuestName, actionLogText, currentLang);
 
       loading.classList.add('hidden');
       if (res.ok) {
-        if (actionLogText === '到着・チェックイン(Checked-In)') {
-          trackStep('GOAL_CHECKIN', 1, facilityName);
-          if (isManualGuideFacility(facilityName)) {
+        if (isCheckIn) {
+          markTodayCheckInSent(canonicalFac);
+          trackStep('GOAL_CHECKIN', 1, canonicalFac);
+          if (isManualGuideFacility(canonicalFac)) {
             let msgWelcome = t('ci_msg_welcome');
             const welcomeName = (currentLang === 'ja') ? rawGuestName : guestDisplayName;
             msgWelcome = msgWelcome.replace('{facility}', () => locFacName).replace('{name}', () => welcomeName);
@@ -797,10 +986,11 @@ document.addEventListener('DOMContentLoaded', async () => {
             alert(t('ci_msg_contact_direct'));
           }
         } else {
-          trackStep('GOAL_CHECKOUT', 1, facilityName);
+          clearTodayCheckInSent();
+          trackStep('GOAL_CHECKOUT', 1, canonicalFac);
           alert(t('co_msg_success'));
         }
-        renderGuestActionMenu(rawGuestName, facilityName);
+        renderGuestActionMenu(rawGuestName, canonicalFac);
       } else if (res.status === 'auth_expired') {
         saveOtaToken('');
         alert(res.message || t('sessionExpired'));
@@ -812,9 +1002,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     };
 
-    document.getElementById('btn-in').addEventListener('click', () => submitAction(t('checkInBtn'), '到着・チェックイン(Checked-In)'));
-    document.getElementById('btn-out').addEventListener('click', () => submitAction(t('checkOutBtn'), '出発・チェックアウト(Checked-Out)'));
-    document.getElementById('btn-back').addEventListener('click', () => renderGuestActionMenu(rawGuestName, facilityName));
+    document.getElementById('btn-in').addEventListener('click', () => submitAction(true, '到着・チェックイン(Checked-In)'));
+    document.getElementById('btn-out').addEventListener('click', () => submitAction(false, '出発・チェックアウト(Checked-Out)'));
+    document.getElementById('btn-back').addEventListener('click', () => renderGuestActionMenu(rawGuestName, canonicalFac));
   }
 
   function renderGuestContactCategory(rawGuestName, facilityName) {
