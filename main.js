@@ -2000,12 +2000,15 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const memoHtml = renderItemMemoBlockHtml(facilityName, item.key);
     const itemWrapCls = (!isShortageView && zeroFlag) ? 'inv-item inv-item-zero' : 'inv-item';
+    const itemTitleHtml = isShortageView
+      ? `🏠 ${escapeHtml(facilityName)}`
+      : `${catTagHtml}${escapeHtml(item.name)}${unitLabel}`;
 
     return `
       <div class="${itemWrapCls}">
         ${shortageStatusBarHtml}
         <div class="inv-item-top">
-          <span class="inv-item-name">${catTagHtml}${escapeHtml(item.name)}${unitLabel}</span>
+          <span class="inv-item-name">${itemTitleHtml}</span>
           ${zeroPillHtml}
         </div>
         ${controlHtml}
@@ -2070,7 +2073,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     return html;
   }
 
-  // 🛒 要補充まとめ（配下に「クリーニング・洗濯物」「消耗品」ボタンを分離し、種別に応じたステータスを表示）
+  // 🛒 要補充まとめ（配下に「クリーニング・洗濯物」「消耗品」ボタンを分離し、①モノベース → ②施設ベースで表示）
   function renderShortageSummaryHtml(shortageCounts) {
     const activeCatDef = getShortageCategoryDef(currentShortageCat);
     const activeCatId = activeCatDef.id;
@@ -2093,36 +2096,38 @@ document.addEventListener('DOMContentLoaded', async () => {
     let listHtml = '';
     let anyShortageInCat = false;
 
-    FACILITY_LIST.forEach(fac => {
-      const facData = inventoryCache[fac] || {};
-      const shortageItems = [];
+    // ①モノベース（マスタ定義順）→ ②施設ベース（FACILITY_LIST順）でグルーピング表示
+    INVENTORY_SECTIONS.forEach(sec => {
+      sec.items.forEach(item => {
+        if (getItemCategoryId(item) !== activeCatId) return;
 
-      INVENTORY_SECTIONS.forEach(sec => {
-        getFacilityItemsForSection(sec, fac).forEach(item => {
-          if (getItemCategoryId(item) === activeCatId && isItemShortage(item, facData[item.key])) {
-            shortageItems.push(item);
-          }
+        const shortageFacs = FACILITY_LIST.filter(fac => {
+          const isTargetFac = (item.facilities === 'ALL') || (Array.isArray(item.facilities) && item.facilities.includes(fac));
+          if (!isTargetFac) return false;
+          const facData = inventoryCache[fac] || {};
+          return isItemShortage(item, facData[item.key]);
         });
+
+        if (shortageFacs.length > 0) {
+          anyShortageInCat = true;
+          const zeroCnt = shortageFacs.filter(fac => {
+            const facData = inventoryCache[fac] || {};
+            return isItemZero(item, facData[item.key]);
+          }).length;
+          const zeroBadge = zeroCnt > 0 ? ` / 🚨無:${zeroCnt}` : '';
+          const catTag = activeCatDef.shortTag ? `${escapeHtml(activeCatDef.shortTag)} ` : '';
+          const unitLabel = item.unit ? `（単位：${escapeHtml(item.unit)}）` : '';
+
+          listHtml += `<div class="shortage-fac-title">${catTag}${escapeHtml(item.name)}${unitLabel} （${shortageFacs.length}施設${zeroBadge}）</div>`;
+          shortageFacs.forEach(fac => {
+            const facData = inventoryCache[fac] || {};
+            const entry = facData[item.key];
+            const isZero = isItemZero(item, entry);
+            const cardCls = isZero ? 'shortage-card shortage-card-zero' : 'shortage-card';
+            listHtml += `<div class="${cardCls}">${renderSingleInventoryItemHtml(fac, item, entry, true)}</div>`;
+          });
+        }
       });
-
-      if (shortageItems.length > 0) {
-        anyShortageInCat = true;
-        // 「無（0）」を優先して上位表示
-        shortageItems.sort((a, b) => {
-          const az = isItemZero(a, facData[a.key]) ? 0 : 1;
-          const bz = isItemZero(b, facData[b.key]) ? 0 : 1;
-          return az - bz;
-        });
-
-        const zeroCnt = shortageItems.filter(it => isItemZero(it, facData[it.key])).length;
-        const zeroBadge = zeroCnt > 0 ? ` / 🚨無:${zeroCnt}` : '';
-        listHtml += `<div class="shortage-fac-title">🏠 ${escapeHtml(fac)} （${escapeHtml(activeCatDef.label)}: ${shortageItems.length}件${zeroBadge}）</div>`;
-        shortageItems.forEach(item => {
-          const isZero = isItemZero(item, facData[item.key]);
-          const cardCls = isZero ? 'shortage-card shortage-card-zero' : 'shortage-card';
-          listHtml += `<div class="${cardCls}">${renderSingleInventoryItemHtml(fac, item, facData[item.key], true)}</div>`;
-        });
-      }
     });
 
     if (!anyShortageInCat) {
